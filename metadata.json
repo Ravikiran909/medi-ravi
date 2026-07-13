@@ -1,0 +1,6 @@
+{
+  "name": "MedEnhance AI",
+  "description": "AI-powered medical image enhancement platform with side-by-side comparison, metrics, history, and automated clinical recommendations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

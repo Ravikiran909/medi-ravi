@@ -1,0 +1,218 @@
+import express from "express";
+import path from "path";
+import dotenv from "dotenv";
+import { GoogleGenAI, Type, Schema } from "@google/genai";
+import { createServer as createViteServer } from "vite";
+
+// Load environment variables from .env
+dotenv.config();
+
+const app = express();
+const PORT = 3000;
+
+// Enable body parser for JSON payloads (allowing large medical images or base64 if needed)
+app.use(express.json({ limit: "50mb" }));
+app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+
+// Initialize Gemini SDK lazily to avoid crashes if API key is missing on startup
+let ai: GoogleGenAI | null = null;
+
+function getGeminiClient(): GoogleGenAI | null {
+  if (!ai && process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== "MY_GEMINI_API_KEY") {
+    try {
+      ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      console.log("Successfully initialized Gemini API client.");
+    } catch (e) {
+      console.error("Failed to initialize Gemini API client:", e);
+    }
+  }
+  return ai;
+}
+
+/**
+ * Robust medical recommendation fallback generator in case of missing/invalid API key
+ */
+function getLocalFallbackRecommendation(
+  scanType: string,
+  method: string,
+  notes: string
+) {
+  const normalizedScan = scanType.toLowerCase();
+  let details: string[] = [];
+  let findings = "";
+  let impact = "";
+  let diagnostic = "";
+
+  if (normalizedScan.includes("mri")) {
+    findings = "The magnetic resonance imaging (MRI) scan shows structural borders that were previously obscured by low-frequency RF coil noise and field inhomogeneity.";
+    impact = "Enhancement significantly isolates high-contrast boundaries of soft tissue, cranial gray/white matter junctions, or ligamentous attachments depending on the plane of acquisition.";
+    details = [
+      "Clarified delineation of soft-tissue lesions or lesions with T1/T2 signal variance.",
+      "Sharpened cerebrospinal fluid (CSF) interfaces along the cortical sulci.",
+      "Heightened gray-matter / white-matter interface mapping for demyelination assessments."
+    ];
+    diagnostic = "Assists in identifying lesions, small microvascular changes, or structural anomalies that might otherwise blend into background thermal noise.";
+  } else if (normalizedScan.includes("ct")) {
+    findings = "Computed Tomography (CT) spatial detail is improved, counteracting standard quantum mottle and low-dose reconstruction artifacts.";
+    impact = "Improves cortical bone mapping and vascular boundaries, reducing beam-hardening shadows and sharpening high-density voxel transitions.";
+    details = [
+      "Enhanced visualization of fine pulmonary nodules and parenchymal patterns.",
+      "Sharpened trabecular bone patterns and micro-fracture line margins.",
+      "Isolated arterial and venous contrast borders in pulmonary embolism or general angiographic scans."
+    ];
+    diagnostic = "Provides improved volumetric edge detection, assisting in the localization of tiny densities, micro-calcifications, or organ border infiltrations.";
+  } else if (normalizedScan.includes("ultrasound")) {
+    findings = "The Ultrasound (US) sonogram enhancement counters severe speckle noise and acoustic attenuation, enhancing structural outlines.";
+    impact = "Acoustic impedance boundaries are amplified, smoothing out uniform cystic spaces while sharpening acoustic shadowing and hyperechoic margins.";
+    details = [
+      "Substantial speckle noise reduction in organ parenchyma (liver, kidney, uterus).",
+      "Sharpened organ borders and vascular wall reflections.",
+      "Amplified contrast of solid vs. cystic lesion boundaries for malignancy risk-stratification."
+    ];
+    diagnostic = "Facilitates clear differentiation of cystic fluid collections from solid soft tissue masses, and heightens peripheral vascular resistance visualization.";
+  } else {
+    // Default/X-Ray
+    findings = "The radiography (X-Ray) spatial resolution is enhanced, boosting dense calcium and soft-tissue interfaces while stabilizing air-fluid interfaces.";
+    impact = "Heightens trabecular clarity and bone fracture lines, while improving pulmonary vasculature contrast over dense retro-cardiac zones.";
+    details = [
+      "Pronounced trabecular bony details and structural alignment visualization.",
+      "Enhanced pulmonary vascular marking clarity, reducing pleural fusion obscuration.",
+      "Improved foreign object, implant, or catheter placement visibility."
+    ];
+    diagnostic = "Simplifies hairline fracture identification, chest consolidation boundaries, and soft tissue/cartilage space integrity analysis.";
+  }
+
+  if (notes) {
+    findings += ` Clinical note correlation: "${notes}" is taken into account regarding target anatomical features.`;
+  }
+
+  return {
+    findingsSummary: findings,
+    clinicalImpact: impact,
+    anatomicalDetailsEnhanced: details,
+    diagnosticAssistance: diagnostic,
+    caveat: "IMPORTANT NOTICE: This recommendation report is generated by MedEnhance AI's automated engine as an secondary evaluation aid. It is NOT a clinical diagnosis or medical opinion. All original and enhanced images must be reviewed by a board-certified radiologist or licensed medical professional before making clinical decisions."
+  };
+}
+
+// API Routes
+app.post("/api/recommend", async (req, res) => {
+  try {
+    const { scanType, method, metrics, notes = "" } = req.body;
+
+    if (!scanType) {
+      res.status(400).json({ error: "Missing scanType parameter." });
+      return;
+    }
+
+    const client = getGeminiClient();
+
+    if (!client) {
+      // Return high-fidelity local fallback if no API key is provided
+      const fallback = getLocalFallbackRecommendation(scanType, method, notes);
+      res.json({
+        ...fallback,
+        isDemo: true,
+        message: "Using locally synthesized clinical logic (Set GEMINI_API_KEY secret for real-time generative recommendations)."
+      });
+      return;
+    }
+
+    const prompt = `
+You are an expert AI Radiologist and Clinical Imaging Consultant.
+Analyze the following enhancement metadata for a medical scan:
+- **Scan Modality/Type**: ${scanType}
+- **Enhancement Filter applied**: ${method}
+- **Quantifiable Quality Improvement Metrics**:
+  - Peak Signal-to-Noise Ratio (PSNR): ${metrics?.psnr ?? "N/A"} dB
+  - Structural Similarity Index (SSIM): ${metrics?.ssim ?? "N/A"}
+  - processing time: ${metrics?.processingTimeMs ?? "N/A"} ms
+  - Original Image Contrast/Quality Score: ${metrics?.originalQuality ?? "N/A"}/100
+  - Enhanced Image Contrast/Quality Score: ${metrics?.enhancedQuality ?? "N/A"}/100
+- **Doctor/Clinical Notes**: "${notes}"
+
+Generate a highly precise, realistic medical recommendation report. Explain how this digital enhancement helps a doctor visualize fine details, tissues, margins, lesions, or bone structure better. 
+Keep it concise, objective, and clinically relevant. Do not suggest a definitive diagnosis, but rather focus on *what visual details are enhanced* and *how that facilitates diagnostic interpretation*.
+
+Provide your response in raw JSON format strictly matching this schema:
+{
+  "findingsSummary": "Description of what features are visualizable and how the noise/contrast is improved",
+  "clinicalImpact": "How this improvement translates to clinical value (e.g. reduced eye fatigue, easier lesion border mapping)",
+  "anatomicalDetailsEnhanced": ["3-4 specific anatomical structures or features that are clarified by this enhancement"],
+  "diagnosticAssistance": "How it aids the physician in screening, diagnostic confirmation, or surgical planning",
+  "caveat": "Always include a formal, professional radiological disclaimer"
+}
+`;
+
+    const response = await client.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            findingsSummary: { type: Type.STRING },
+            clinicalImpact: { type: Type.STRING },
+            anatomicalDetailsEnhanced: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING }
+            },
+            diagnosticAssistance: { type: Type.STRING },
+            caveat: { type: Type.STRING }
+          },
+          required: ["findingsSummary", "clinicalImpact", "anatomicalDetailsEnhanced", "diagnosticAssistance", "caveat"]
+        }
+      }
+    });
+
+    const responseText = response.text;
+    if (!responseText) {
+      throw new Error("Empty response from Gemini.");
+    }
+
+    const report = JSON.parse(responseText);
+    res.json(report);
+
+  } catch (error: any) {
+    console.error("Gemini AI Recommendation error:", error);
+    // Graceful fallback on error so the app never fails
+    const { scanType, method, notes = "" } = req.body;
+    const fallback = getLocalFallbackRecommendation(scanType || "X-Ray", method || "balanced", notes);
+    res.json({
+      ...fallback,
+      isDemo: true,
+      errorInfo: error.message,
+      message: "An error occurred with the AI agent. Switched to local medical knowledge system."
+    });
+  }
+});
+
+// Vite Middleware & Static Serving Setup
+async function initializeServer() {
+  if (process.env.NODE_ENV !== "production") {
+    // Development Mode: Mount Vite's dev server middleware
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+    console.log("Mounted Vite development middleware.");
+  } else {
+    // Production Mode: Serve compiled static assets
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+    console.log("Serving production static files from dist.");
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`MedEnhance AI Server is live on http://localhost:${PORT}`);
+  });
+}
+
+initializeServer().catch((err) => {
+  console.error("Failed to boot full-stack server:", err);
+});
